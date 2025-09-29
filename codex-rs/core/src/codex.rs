@@ -71,6 +71,7 @@ use crate::exec_command::WriteStdinParams;
 use crate::exec_env::create_env;
 use crate::mcp_connection_manager::McpConnectionManager;
 use crate::mcp_tool_call::handle_mcp_tool_call;
+use crate::model_client_adapter::CoreModelClientAdapter;
 use crate::model_family::find_family_for_model;
 use crate::model_provider_info::ModelProviderExt;
 use crate::openai_model_info::get_model_info;
@@ -119,6 +120,7 @@ use crate::sandbox::BackendRegistry;
 use crate::sandbox::ExecPlan;
 use crate::sandbox::ExecRuntimeContext;
 use crate::sandbox::PreparedExec;
+use crate::sandbox::build_exec_params_for_apply_patch;
 use crate::sandbox::prepare_exec_invocation;
 use crate::sandbox::run_with_plan;
 use crate::shell;
@@ -136,6 +138,7 @@ use codex_agent::apply_patch::ApplyPatchExec;
 use codex_agent::apply_patch::InternalApplyPatchInvocation;
 use codex_agent::apply_patch::apply_patch;
 use codex_agent::apply_patch::convert_apply_patch_to_protocol;
+use codex_agent::model_client::ModelClientAdapter;
 use codex_agent::services::ApprovalCoordinator;
 use codex_agent::session_services::SessionServices;
 use codex_protocol::config_types::ReasoningEffort as ReasoningEffortConfig;
@@ -246,14 +249,15 @@ impl Codex {
 
         // Construct the model client and initial turn context before handing off to the runtime.
         let credentials_provider: Option<Arc<dyn CredentialsProvider>> = Some(auth_manager.clone());
-        let client = ModelClient::new(
-            agent_config.clone(),
-            credentials_provider,
-            configure_session.provider.clone(),
-            configure_session.model_reasoning_effort,
-            configure_session.model_reasoning_summary,
-            conversation_id,
-        );
+        let client: Arc<dyn ModelClientAdapter<Error = CodexErr>> =
+            Arc::new(CoreModelClientAdapter::new(ModelClient::new(
+                agent_config.clone(),
+                credentials_provider,
+                configure_session.provider.clone(),
+                configure_session.model_reasoning_effort,
+                configure_session.model_reasoning_summary,
+                conversation_id,
+            )));
         let tools_config = ToolsConfig::new(&ToolsConfigParams {
             model_family: &agent_config.model_family,
             include_plan_tool: agent_config.include_plan_tool,
@@ -386,9 +390,8 @@ pub(crate) struct Session {
 }
 
 /// The context needed for a single turn of the conversation.
-#[derive(Debug)]
 pub(crate) struct TurnContext {
-    pub(crate) client: ModelClient,
+    pub(crate) client: Arc<dyn ModelClientAdapter<Error = CodexErr>>,
     /// The session's current working directory. All relative paths provided by
     /// the model as well as sandbox policies are resolved against this path
     /// instead of `std::env::current_dir()`.
@@ -408,6 +411,22 @@ impl TurnContext {
         path.as_ref()
             .map(PathBuf::from)
             .map_or_else(|| self.cwd.clone(), |p| self.cwd.join(p))
+    }
+}
+
+impl std::fmt::Debug for TurnContext {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TurnContext")
+            .field("cwd", &self.cwd)
+            .field("base_instructions", &self.base_instructions)
+            .field("user_instructions", &self.user_instructions)
+            .field("approval_policy", &self.approval_policy)
+            .field("sandbox_policy", &self.sandbox_policy)
+            .field("shell_environment_policy", &self.shell_environment_policy)
+            .field("tools_config", &self.tools_config)
+            .field("is_review_mode", &self.is_review_mode)
+            .field("final_output_json_schema", &self.final_output_json_schema)
+            .finish()
     }
 }
 
@@ -1232,14 +1251,15 @@ async fn submission_loop(
                     updated_config.model_context_window = Some(model_info.context_window);
                 }
 
-                let client = ModelClient::new(
-                    Arc::new(updated_config),
-                    auth_manager,
-                    provider,
-                    effective_effort,
-                    effective_summary,
-                    sess.conversation_id,
-                );
+                let client: Arc<dyn ModelClientAdapter<Error = CodexErr>> =
+                    Arc::new(CoreModelClientAdapter::new(ModelClient::new(
+                        Arc::new(updated_config),
+                        auth_manager,
+                        provider,
+                        effective_effort,
+                        effective_summary,
+                        sess.conversation_id,
+                    )));
 
                 let new_approval_policy = approval_policy.unwrap_or(prev.approval_policy);
                 let new_sandbox_policy = sandbox_policy
@@ -1323,14 +1343,15 @@ async fn submission_loop(
 
                     // Build a new client with per‑turn reasoning settings.
                     // Reuse the same provider and session id; auth defaults to env/API key.
-                    let client = ModelClient::new(
-                        Arc::new(per_turn_config),
-                        auth_manager,
-                        provider,
-                        effort,
-                        summary,
-                        sess.conversation_id,
-                    );
+                    let client: Arc<dyn ModelClientAdapter<Error = CodexErr>> =
+                        Arc::new(CoreModelClientAdapter::new(ModelClient::new(
+                            Arc::new(per_turn_config),
+                            auth_manager,
+                            provider,
+                            effort,
+                            summary,
+                            sess.conversation_id,
+                        )));
 
                     let fresh_turn_context = TurnContext {
                         client,
@@ -1584,14 +1605,15 @@ async fn spawn_review_thread(
     }
 
     let per_turn_config = Arc::new(per_turn_config);
-    let client = ModelClient::new(
-        per_turn_config.clone(),
-        auth_manager,
-        provider,
-        per_turn_config.model_reasoning_effort,
-        per_turn_config.model_reasoning_summary,
-        sess.conversation_id,
-    );
+    let client: Arc<dyn ModelClientAdapter<Error = CodexErr>> =
+        Arc::new(CoreModelClientAdapter::new(ModelClient::new(
+            per_turn_config.clone(),
+            auth_manager,
+            provider,
+            per_turn_config.model_reasoning_effort,
+            per_turn_config.model_reasoning_summary,
+            sess.conversation_id,
+        )));
 
     let review_turn_context = TurnContext {
         client,
@@ -2673,6 +2695,8 @@ async fn handle_container_exec_with_params(
         )));
     }
 
+    let mut params = params;
+
     // check if this was a patch, and apply it if so
     let apply_patch_exec = match maybe_parse_apply_patch_verified(&params.command, &params.cwd) {
         MaybeApplyPatchVerified::Body(changes) => {
@@ -2685,6 +2709,7 @@ async fn handle_container_exec_with_params(
             match apply_patch(sess, apply_patch_context, &sub_id, &call_id, changes).await {
                 InternalApplyPatchInvocation::Output(item) => return item,
                 InternalApplyPatchInvocation::DelegateToExec(apply_patch_exec) => {
+                    params = build_exec_params_for_apply_patch(&apply_patch_exec, &params)?;
                     Some(apply_patch_exec)
                 }
             }
@@ -2711,7 +2736,9 @@ async fn handle_container_exec_with_params(
 
     let prepared = prepare_exec_invocation(
         sess,
-        turn_context,
+        turn_context.approval_policy,
+        &turn_context.sandbox_policy,
+        &turn_context.cwd,
         &sub_id,
         &call_id,
         params,
@@ -3560,14 +3587,15 @@ mod tests {
         let config = Arc::new(config);
         let agent_config = Arc::new(AgentConfig::from(config.as_ref()));
         let conversation_id = ConversationId::default();
-        let client = ModelClient::new(
-            agent_config.clone(),
-            None,
-            agent_config.model_provider.clone(),
-            agent_config.model_reasoning_effort,
-            agent_config.model_reasoning_summary,
-            conversation_id,
-        );
+        let client: Arc<dyn ModelClientAdapter<Error = CodexErr>> =
+            Arc::new(CoreModelClientAdapter::new(ModelClient::new(
+                agent_config.clone(),
+                None,
+                agent_config.model_provider.clone(),
+                agent_config.model_reasoning_effort,
+                agent_config.model_reasoning_summary,
+                conversation_id,
+            )));
         let tools_config = ToolsConfig::new(&ToolsConfigParams {
             model_family: &agent_config.model_family,
             include_plan_tool: agent_config.include_plan_tool,
