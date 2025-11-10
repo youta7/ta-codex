@@ -1075,7 +1075,7 @@ dependencies = [
  "codex-utils-string",
  "codex-utils-tokenizer",
  "codex-windows-sandbox",
- "core-foundation 0.9.4",
+ "core-foundation 0.10.1",
  "core_test_support",
  "dirs",
  "dunce",
